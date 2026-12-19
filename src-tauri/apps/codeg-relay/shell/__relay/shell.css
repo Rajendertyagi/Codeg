@@ -167,6 +167,21 @@ input {
     max(24px, env(safe-area-inset-bottom, 0px));
 }
 
+/* A screen over the App frame while the frame loads underneath. */
+.screen-cover {
+  position: fixed;
+  inset: 0;
+  z-index: 5;
+  overflow-y: auto;
+  background: var(--background);
+}
+
+.opening-progress {
+  min-height: 1.5em;
+  margin-top: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
 .card {
   width: 100%;
   max-width: 380px;
@@ -213,6 +228,27 @@ input {
   margin: 20px 0 0;
   color: var(--muted-foreground);
   font-size: 12.5px;
+}
+
+/* A limit of this browser the user should know before relying on it. */
+.card-warning {
+  width: 100%;
+  margin: 16px 0 0;
+  padding: 10px 12px;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--muted);
+  color: var(--foreground);
+  font-size: 13px;
+  text-align: start;
+}
+
+.card-warning .icon-sm {
+  flex: none;
+  margin-block-start: 2px;
 }
 
 .card-foot {

@@ -190,8 +190,6 @@ export interface TunnelTimings {
   /** How long a probe PING waits for any frame before the tunnel closes. */
   probeTimeoutMs?: number
   creditStallTimeoutMs?: number
-  /** fetch(): time from the end of the request to `RESP_OPEN`. */
-  responseHeadTimeoutMs?: number
   /** How long a closing WebSocket waits for the Host's `WS_CLOSE`. */
   wsCloseTimeoutMs?: number
   rekeyAfterBytes?: number
@@ -218,7 +216,6 @@ export interface TunnelOptions extends TunnelTimings {
 const EMPTY = new Uint8Array(0)
 /** A probe PING must see some frame back within this long. */
 const PROBE_TIMEOUT_MS = 5_000
-const RESPONSE_HEAD_TIMEOUT_MS = 60_000
 const WS_CLOSE_TIMEOUT_MS = 10_000
 /** Upload responses are small JSON documents; anything bigger is a bug. */
 const MAX_UPLOAD_RESPONSE = 8 * 1024 * 1024
@@ -341,6 +338,37 @@ function splitPath(path: string): { path: string; query: string } {
   const q = path.indexOf("?")
   if (q < 0) return { path, query: "" }
   return { path: path.slice(0, q), query: path.slice(q + 1) }
+}
+
+/**
+ * Whether a request asks the Host for a gzip body (§11): the App's scripts
+ * and JSON are several times smaller that way, and every byte crosses the
+ * relay. Not for a range (part of an encoded body is no part of the file),
+ * not when the caller chose an encoding, and not where the browser cannot
+ * decode one.
+ */
+function asksForGzip(headers: readonly [string, string][]): boolean {
+  if (typeof DecompressionStream === "undefined") return false
+  return !headers.some(([name]) => {
+    const lower = name.toLowerCase()
+    return lower === "range" || lower === "accept-encoding"
+  })
+}
+
+function isGzipEncoded(headers: readonly [string, string][]): boolean {
+  return headers.some(
+    ([name, value]) =>
+      name.toLowerCase() === "content-encoding" &&
+      value.trim().toLowerCase() === "gzip"
+  )
+}
+
+/** A response's headers once its gzip body is decoded. */
+function decodedHeaders(headers: [string, string][]): [string, string][] {
+  return headers.filter(([name]) => {
+    const lower = name.toLowerCase()
+    return lower !== "content-encoding" && lower !== "content-length"
+  })
 }
 
 function stripQuestionMark(query: string): string {
@@ -562,7 +590,6 @@ export class Tunnel {
   private readonly visibleIdleMs: number
   private readonly probeTimeoutMs: number
   private readonly stallMs: number
-  private readonly headTimeoutMs: number
   private readonly wsCloseTimeoutMs: number
   private readonly rekeyAfterBytes: number
   private readonly rekeyAfterMs: number
@@ -624,7 +651,6 @@ export class Tunnel {
     this.visible = opts.visible ?? true
     this.onEnd = opts.onEnd ?? null
     this.stallMs = opts.creditStallTimeoutMs ?? CREDIT_STALL_TIMEOUT_MS
-    this.headTimeoutMs = opts.responseHeadTimeoutMs ?? RESPONSE_HEAD_TIMEOUT_MS
     this.wsCloseTimeoutMs = opts.wsCloseTimeoutMs ?? WS_CLOSE_TIMEOUT_MS
     this.rekeyAfterBytes = opts.rekeyAfterBytes ?? REKEY_AFTER_BYTES
     this.rekeyAfterMs = opts.rekeyAfterMs ?? REKEY_AFTER_MS
@@ -769,13 +795,16 @@ export class Tunnel {
     }
     const method = req.method
     const reqBody = req.body
+    const gzip = asksForGzip(req.headers)
     const open = httpOpenFrame(
       0,
       {
         method,
         path: req.path,
         query: stripQuestionMark(req.query),
-        headers: req.headers,
+        headers: gzip
+          ? [...req.headers, ["accept-encoding", "gzip"]]
+          : req.headers,
       },
       reqBody === null
     )
@@ -801,20 +830,18 @@ export class Tunnel {
       reader?.cancel(reason).catch(() => undefined)
     }
 
+    // No deadline of its own for the response head: some Host calls run for
+    // many minutes, the heartbeat notices a dead link (and the teardown fails
+    // every stream), and only the caller knows how long it is willing to
+    // wait. It gives up through `signal`, which resets the stream.
     return new Promise<TunnelResponse>((resolve, reject) => {
       let settled = false
       let body: BodyController | null = null
-      let headTimer: Timer | null = null
       // Assigned once the open leaves the queue (see `pending`).
       let st!: HttpStream
       let started = false
-      const clearHeadTimer = () => {
-        if (headTimer !== null) clearTimeout(headTimer)
-        headTimer = null
-      }
       const handlers: HttpHandlers = {
         head: (status, headers, fin) => {
-          clearHeadTimer()
           settled = true
           const nullBody =
             fin ||
@@ -828,14 +855,20 @@ export class Tunnel {
               (discarded) => this.cancelResponse(st, discarded)
             )
           }
-          resolve({ status, headers, body: body ? body.stream : null })
+          let stream = body ? body.stream : null
+          // Decoded here, so every caller gets the body the App asked for.
+          if (gzip && isGzipEncoded(headers)) {
+            headers = decodedHeaders(headers)
+            stream =
+              stream?.pipeThrough(new DecompressionStream("gzip")) ?? null
+          }
+          resolve({ status, headers, body: stream })
         },
         data: (payload, fin) => {
           if (body) body.push(payload, fin)
           else this.credit(st, payload.length)
         },
         fail: (err) => {
-          clearHeadTimer()
           cancelReader(err)
           if (!settled) {
             settled = true
@@ -848,24 +881,12 @@ export class Tunnel {
         stopRequest: () =>
           cancelReader(new TunnelError("reset", "stream ended")),
       }
-      const armHeadTimer = () => {
-        if (settled || st.released) return
-        headTimer = setTimeout(() => {
-          if (settled) return
-          this.resetStream(st)
-          handlers.fail(new TunnelError("timeout", "no response from the host"))
-        }, this.headTimeoutMs)
-      }
-
       const pending: PendingOpen = {
         start: () => {
           started = true
           st = this.openHttp(open, handlers)
-          if (reader === null) {
-            armHeadTimer()
-            return
-          }
-          this.pipeBody(st, reader).then(armHeadTimer, (err: unknown) => {
+          if (reader === null) return
+          this.pipeBody(st, reader).then(undefined, (err: unknown) => {
             cancelReader(err)
             if (st.released || this.state === "closed") return
             // The request body itself failed: abandon the exchange.

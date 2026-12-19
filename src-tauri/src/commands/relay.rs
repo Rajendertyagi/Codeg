@@ -18,13 +18,6 @@ pub fn relay_get_status_core(runtime: &RelayRuntime) -> RelayStatus {
     runtime.status()
 }
 
-pub async fn relay_set_enabled_core(
-    runtime: &RelayRuntime,
-    enabled: bool,
-) -> Result<RelayStatus, AppCommandError> {
-    runtime.set_enabled(enabled).await
-}
-
 pub async fn relay_set_srn_enabled_core(
     runtime: &RelayRuntime,
     enabled: bool,
@@ -43,6 +36,12 @@ pub async fn relay_refresh_srn_regions_core(
     runtime: &RelayRuntime,
 ) -> Result<RelayStatus, AppCommandError> {
     runtime.refresh_srn_regions().await
+}
+
+pub async fn relay_measure_srn_regions_core(
+    runtime: &RelayRuntime,
+) -> Result<RelayStatus, AppCommandError> {
+    runtime.measure_srn_regions().await
 }
 
 pub async fn relay_add_own_core(
@@ -127,11 +126,6 @@ pub async fn relay_get_status() -> Result<RelayStatus, AppCommandError> {
 }
 
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
-pub async fn relay_set_enabled(enabled: bool) -> Result<RelayStatus, AppCommandError> {
-    relay_set_enabled_core(&*require_runtime()?, enabled).await
-}
-
-#[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn relay_set_srn_enabled(enabled: bool) -> Result<RelayStatus, AppCommandError> {
     relay_set_srn_enabled_core(&*require_runtime()?, enabled).await
 }
@@ -144,6 +138,11 @@ pub async fn relay_set_srn_region(region_id: String) -> Result<RelayStatus, AppC
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
 pub async fn relay_refresh_srn_regions() -> Result<RelayStatus, AppCommandError> {
     relay_refresh_srn_regions_core(&*require_runtime()?).await
+}
+
+#[cfg_attr(feature = "tauri-runtime", tauri::command)]
+pub async fn relay_measure_srn_regions() -> Result<RelayStatus, AppCommandError> {
+    relay_measure_srn_regions_core(&*require_runtime()?).await
 }
 
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]

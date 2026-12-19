@@ -1,9 +1,10 @@
 "use client"
 
 // Settings → Remote access: using this computer's Codeg from a phone or
-// another computer. Two methods, each on its own switch and usable together —
-// direct access (the former "Web service") and relay access — then the
-// devices that can reach it.
+// another computer. A status card, then the connection methods — SpaceRing's
+// hosted relay, self-hosted relays and direct access, each on its own switch
+// and usable together — then the devices that can reach it, and resetting
+// this computer's identity.
 //
 // Where the page is shown:
 // - the desktop app's own windows: everything, editable;
@@ -14,11 +15,12 @@
 // - anywhere else (a remote workspace window): the same note, as the remote
 //   access shown would not be this computer's.
 
-import { useState, useSyncExternalStore } from "react"
+import { useEffect, useState, useSyncExternalStore } from "react"
 import { Laptop } from "lucide-react"
 import { useTranslations } from "next-intl"
 
 import { ConnectDeviceDialog } from "@/components/remote-access/connect-device-dialog"
+import { useChooseSrnRegionRequests } from "@/components/remote-access/helpers"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { isRelayEmbedded } from "@/lib/relay/embedded"
 import {
@@ -31,12 +33,19 @@ import {
 import { isDesktop } from "@/lib/transport"
 
 import { DevicesSection } from "./devices-section"
-import { DirectAccessCard, preferredDirectAddress } from "./direct-access-card"
-import { OverviewCard } from "./overview-card"
-import { ConfirmDialog } from "./parts"
-import { RelayAccessCard } from "./relay-access-card"
-import { onlineRelayLinks } from "./relay-text"
+import { DirectAccessRow, useDirectToggle } from "./direct-access-card"
+import { StatusCard } from "./overview-card"
+import { ConfirmDialog, Section } from "./parts"
+import {
+  AddOwnRelayRow,
+  IdentitySection,
+  OwnRelayRow,
+  SrnRelayRow,
+} from "./relay-access-card"
+import { onlineRelayLinks, ownLinksOf, srnLinkOf } from "./relay-text"
+import { measureRegionsQuietly, SrnRegionDialog } from "./srn-region"
 import { useDirectAccess, type DirectAccessMode } from "./use-direct-access"
+import { useSrnSwitch } from "./use-srn-switch"
 
 export type RemoteAccessPageMode = DirectAccessMode | "embedded" | "elsewhere"
 
@@ -60,36 +69,21 @@ function PageHeader() {
   )
 }
 
-function SectionHeading({
-  title,
-  hint,
-}: {
-  title: React.ReactNode
-  hint?: React.ReactNode
-}) {
-  return (
-    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-      <h2 className="text-sm font-semibold">{title}</h2>
-      {hint ? (
-        <span className="text-xs text-muted-foreground">{hint}</span>
-      ) : null}
-    </div>
-  )
-}
-
 function ManageOnComputer({ mode }: { mode: "embedded" | "elsewhere" }) {
   const t = useTranslations("RemoteAccessSettings")
   return (
     <section
       role="note"
-      className="flex items-start gap-3 rounded-xl border bg-card p-4"
+      className="grid min-h-16 grid-cols-[2.25rem_minmax(0,1fr)] items-center gap-x-3 rounded-xl border bg-card px-4 py-3"
     >
-      <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-        <Laptop className="size-4" aria-hidden="true" />
+      <span className="grid size-9 place-items-center rounded-[10px] bg-muted text-muted-foreground">
+        <Laptop className="size-[18px]" aria-hidden="true" />
       </span>
-      <div className="min-w-0 space-y-1">
-        <h2 className="text-sm font-semibold">{t("manageOnComputer.title")}</h2>
-        <p className="text-xs leading-5 text-muted-foreground">
+      <div className="min-w-0">
+        <h2 className="text-[13px] leading-5 font-medium">
+          {t("manageOnComputer.title")}
+        </h2>
+        <p className="mt-px text-xs leading-[18px] text-muted-foreground">
           {mode === "embedded"
             ? t("manageOnComputer.embedded")
             : t("manageOnComputer.elsewhere")}
@@ -102,22 +96,43 @@ function ManageOnComputer({ mode }: { mode: "embedded" | "elsewhere" }) {
 function RemoteAccessContent({ mode }: { mode: DirectAccessMode }) {
   const t = useTranslations("RemoteAccessSettings")
   const direct = useDirectAccess(mode)
+  const directToggle = useDirectToggle(direct)
   const { status: relayStatus, refresh: refreshRelay } = useRelayStatus()
+  const srn = useSrnSwitch(relayStatus, refreshRelay)
+  // "Turn on with SpaceRing" in the status bar, with no region chosen yet,
+  // comes here for the region (the dialog turns SpaceRing on).
+  const { setChoosingRegion } = srn
+  useChooseSrnRegionRequests(() => setChoosingRegion(true))
   const { devices, refresh: refreshDevices } = useRelayDevices()
   const directClients = useDirectAccessClients()
   const { devices: directDevices, refresh: refreshDirectDevices } =
     useDirectDevices()
   const [connectOpen, setConnectOpen] = useState(false)
   const [rotateOpen, setRotateOpen] = useState(false)
+  const [srnOpen, setSrnOpen] = useState(false)
 
   const served = mode === "served"
   // Served, the page itself came in through direct access: it is on even
   // when its status could not be read.
   const directOn = served || Boolean(direct.status)
-  const directPortBusy =
-    !served && !direct.status && direct.portProbe?.state === "occupied"
-  const directAddress = preferredDirectAddress(direct.status?.addresses ?? [])
   const relayOnline = onlineRelayLinks(relayStatus).length > 0
+  const own = ownLinksOf(relayStatus)
+  const maxOwn = relayStatus?.maxOwnRelays ?? 5
+  const srnOn = srnLinkOf(relayStatus)?.enabled ?? false
+  const anyOn = directOn || srnOn || own.some((link) => link.enabled)
+
+  // With SpaceRing on, the region picker's latencies are measured as the
+  // page opens, in the background, so they are there when it is opened.
+  useEffect(() => {
+    if (srnOn) void measureRegionsQuietly()
+  }, [srnOn])
+  const devicesInUse =
+    (relayStatus?.onlineDevices ?? 0) + (directOn ? (directClients ?? 0) : 0)
+  const devicesAdded = (devices?.length ?? 0) + (directDevices?.length ?? 0)
+  // Nothing is said until both halves are known: the card would otherwise
+  // flash "not turned on" while they load.
+  const known =
+    relayStatus !== undefined && (served || direct.status !== undefined)
 
   // Running, the service restarts on the new token and the old one stops
   // working at once: ask first. Stopped, nobody is on it yet.
@@ -128,39 +143,58 @@ function RemoteAccessContent({ mode }: { mode: DirectAccessMode }) {
 
   return (
     <>
-      <OverviewCard
-        directOn={directOn}
-        directPortBusy={directPortBusy}
-        directAddress={directAddress}
-        relayStatus={relayStatus}
-        directClients={directClients}
-        onConnect={() => setConnectOpen(true)}
-      />
-
-      <div className="space-y-3">
-        <SectionHeading
-          title={t("methods.title")}
-          hint={served ? t("methods.servedHint") : null}
+      {known ? (
+        <StatusCard
+          directOn={directOn}
+          relayStatus={relayStatus}
+          devicesInUse={devicesInUse}
+          devicesAdded={devicesAdded}
+          srn={srn}
+          onAdd={() => setConnectOpen(true)}
+          onUseDirect={() => directToggle.toggle(true)}
+          onChooseRegion={() => setSrnOpen(true)}
         />
-        <DirectAccessCard
+      ) : null}
+
+      <Section
+        title={t("methods.title")}
+        description={t("methods.description")}
+      >
+        <SrnRelayRow
+          status={relayStatus}
+          refresh={refreshRelay}
+          srn={srn}
+          open={srnOpen}
+          onOpenChange={setSrnOpen}
+        />
+        {own.map((link) => (
+          <OwnRelayRow key={link.id} link={link} refresh={refreshRelay} />
+        ))}
+        <DirectAccessRow
           direct={direct}
+          onToggle={directToggle.toggle}
           onRequestRotateToken={requestRotateToken}
         />
-        <RelayAccessCard status={relayStatus} refresh={refreshRelay} />
-      </div>
-
-      <div className="space-y-3">
-        <SectionHeading title={t("devices.title")} hint={t("devices.hint")} />
-        <DevicesSection
-          relayStatus={relayStatus}
-          devices={devices}
-          refreshDevices={refreshDevices}
-          directOn={directOn}
-          directDevices={directDevices}
-          refreshDirectDevices={refreshDirectDevices}
-          served={served}
+        <AddOwnRelayRow
+          count={own.length}
+          max={maxOwn}
+          disabled={!relayStatus || own.length >= maxOwn}
+          refresh={refreshRelay}
         />
-      </div>
+      </Section>
+
+      <DevicesSection
+        relayStatus={relayStatus}
+        devices={devices}
+        refreshDevices={refreshDevices}
+        directDevices={directDevices}
+        refreshDirectDevices={refreshDirectDevices}
+        served={served}
+        canAdd={anyOn}
+        onAdd={() => setConnectOpen(true)}
+      />
+
+      {relayStatus?.hostId ? <IdentitySection refresh={refreshRelay} /> : null}
 
       <ConnectDeviceDialog
         open={connectOpen}
@@ -175,6 +209,15 @@ function RemoteAccessContent({ mode }: { mode: DirectAccessMode }) {
         confirmLabel={t("dialogs.rotateToken.confirm")}
         onConfirm={() => void direct.regenerateToken()}
       />
+      {directToggle.dialog}
+      {srn.tokenDialog}
+      {srn.choosingRegion && relayStatus ? (
+        <SrnRegionDialog
+          status={relayStatus}
+          onOpenChange={srn.setChoosingRegion}
+          onDone={() => void refreshRelay()}
+        />
+      ) : null}
     </>
   )
 }
@@ -188,7 +231,7 @@ export function RemoteAccessSettings() {
 
   return (
     <ScrollArea className="h-full">
-      <div className="w-full space-y-4 p-3 md:p-4">
+      <div className="flex w-full flex-col gap-4 p-3 md:p-4">
         <PageHeader />
         {mode === "embedded" || mode === "elsewhere" ? (
           <ManageOnComputer mode={mode} />

@@ -12,6 +12,7 @@ import {
   getCodegToken,
   unauthorizedSource,
 } from "./transport/web-auth"
+import type { CallOptions } from "./transport/types"
 import { notifyWebUnauthorized } from "./transport/web-connection-store"
 import { isRelayEmbedded } from "./relay/embedded"
 import { shellUpload, type ShellUploadRequest } from "./relay/shell-upload"
@@ -6786,10 +6787,14 @@ export async function getWebServerStatus(): Promise<WebServerInfo | null> {
   return getTransport().call("get_web_server_status")
 }
 
+/** Direct access's saved settings. */
 export interface WebServiceConfig {
   token: string | null
   port: number | null
-  autoStart: boolean
+  /** Read only: direct access was left on, so it reopens when Codeg
+   *  starts. The backend records it on every start and stop and ignores it
+   *  on update (see {@link WebServiceConfigUpdate}). */
+  readonly autoStart: boolean
   /** Saved bind host; `null`/absent means never chosen (the default). */
   host?: WebServiceHost | null
 }
@@ -6805,9 +6810,10 @@ export async function getCliAccessStatus(): Promise<CliAccessStatus> {
 
 /** Turn command-line access on or off; applied at once. */
 export async function setCliAccessEnabled(
-  enabled: boolean
+  enabled: boolean,
+  options?: CallOptions
 ): Promise<CliAccessStatus> {
-  return getTransport().call("cli_access_set_enabled", { enabled })
+  return getTransport().call("cli_access_set_enabled", { enabled }, options)
 }
 
 /** Desktop only: whether this app's `codeg-cli` is on the user's PATH. Asked
@@ -6822,8 +6828,11 @@ export async function installCliTool(): Promise<CliToolStatus> {
   return getShellTransport().call("cli_tool_install")
 }
 
+/** What an update sends: the settings without whether it is on. */
+export type WebServiceConfigUpdate = Omit<WebServiceConfig, "autoStart">
+
 export async function updateWebServiceConfig(
-  config: WebServiceConfig
+  config: WebServiceConfigUpdate
 ): Promise<WebServiceConfig> {
   return getTransport().call("update_web_service_config", { config })
 }
@@ -7117,21 +7126,24 @@ export interface SrnInstanceLogin {
 /** codeg-server: starts a sign-in that returns to `<origin>/srn-callback/`.
  *  `origin` is this page's `window.location.origin`. */
 export async function beginSrnInstanceLogin(
-  origin: string
+  origin: string,
+  options?: CallOptions
 ): Promise<SrnInstanceLogin> {
-  return getTransport().call("srn_instance_begin_login", {
-    origin,
-    locale: getCurrentEffectiveAppLocale(),
-  })
+  return getTransport().call(
+    "srn_instance_begin_login",
+    { origin, locale: getCurrentEffectiveAppLocale() },
+    options
+  )
 }
 
 /** codeg-server: hands over the code and state SpaceRing sent the browser
  *  back with (`/srn-callback/`'s fragment). */
 export async function completeSrnInstanceLogin(
   code: string,
-  state: string
+  state: string,
+  options?: CallOptions
 ): Promise<SrnAccountState> {
-  return getTransport().call("srn_instance_complete", { code, state })
+  return getTransport().call("srn_instance_complete", { code, state }, options)
 }
 
 // ─── Delegation settings ───────────────────────────────────────────────

@@ -2106,10 +2106,6 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         // relay (`relay_guard::RELAY_FORBIDDEN_ROUTES`).
         .route("/relay_get_status", post(handlers::relay::relay_get_status))
         .route(
-            "/relay_set_enabled",
-            post(handlers::relay::relay_set_enabled),
-        )
-        .route(
             "/relay_set_srn_enabled",
             post(handlers::relay::relay_set_srn_enabled),
         )
@@ -2120,6 +2116,10 @@ pub fn build_app_router(config: AppRouterConfig) -> Router {
         .route(
             "/relay_refresh_srn_regions",
             post(handlers::relay::relay_refresh_srn_regions),
+        )
+        .route(
+            "/relay_measure_srn_regions",
+            post(handlers::relay::relay_measure_srn_regions),
         )
         .route("/relay_add_own", post(handlers::relay::relay_add_own))
         .route("/relay_update_own", post(handlers::relay::relay_update_own))
@@ -3182,6 +3182,7 @@ mod tests {
             ("direct_devices", "direct_devices_remove_all"),
             ("relay", "relay_set_srn_region"),
             ("relay", "relay_refresh_srn_regions"),
+            ("relay", "relay_measure_srn_regions"),
         ];
         assert_routed(&routes);
         for (_, name) in routes {

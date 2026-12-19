@@ -2,7 +2,7 @@
  * Which pairing links this page accepts (pure helpers).
  *
  * On SpaceRing every computer has its own page address,
- * `https://<hostId>.<region>.relay.spacering.net`, and everything this
+ * `https://<hostId>.<region>.relay.codeg.app`, and everything this
  * browser keeps for that computer (device key, pairing, worker, push
  * subscription) lives under it. A link for another computer must not be
  * accepted there: it would replace the pairing, and that computer's App
@@ -10,6 +10,7 @@
  * host id in its address and keeps one computer per address, replaced only
  * after the user confirms.
  */
+import { supportedLocale, type Locale } from "../i18n/index.ts"
 import { isHostId, normalizeOrigin } from "../proto/codec.ts"
 import { isPairingFragment } from "../proto/pairing.ts"
 
@@ -29,7 +30,8 @@ export function pageAcceptsHost(hostname: string, hostId: string): boolean {
 }
 
 export type PastedLink =
-  | { ok: true; fragment: string }
+  /** `locale`: the language the link names (`?hl=`), if any. */
+  | { ok: true; fragment: string; locale: Locale | null }
   | { ok: false; reason: "origin" | "bad_link" }
 
 function normalized(origin: string): string | null {
@@ -53,12 +55,21 @@ export function pastedPairingFragment(
   const link = text.trim()
   const hash = link.indexOf("#")
   if (hash < 0) return { ok: false, reason: "bad_link" }
-  const origin = normalized(link.slice(0, hash))
+  // `https://<page>/?hl=<language>#pair=…`: the query is no part of the
+  // origin.
+  const head = link.slice(0, hash)
+  const query = head.indexOf("?")
+  const base = query < 0 ? head : head.slice(0, query)
+  const origin = normalized(base)
   const page = normalized(pageOrigin) ?? pageOrigin
   if (origin === null || origin !== page) {
     return { ok: false, reason: "origin" }
   }
   const fragment = link.slice(hash)
   if (!isPairingFragment(fragment)) return { ok: false, reason: "bad_link" }
-  return { ok: true, fragment }
+  const locale =
+    query < 0
+      ? null
+      : supportedLocale(new URLSearchParams(head.slice(query)).get("hl"))
+  return { ok: true, fragment, locale }
 }

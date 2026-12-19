@@ -233,7 +233,7 @@ mod tests {
             .server
             .post("/api/update_web_service_config")
             .authorization_bearer(&token)
-            .json(&json!({ "config": { "token": "mine-now", "port": 3080, "autoStart": false } }))
+            .json(&json!({ "config": { "token": "mine-now", "port": 3080 } }))
             .await;
         assert_eq!(res.status_code(), StatusCode::FORBIDDEN);
 
@@ -242,7 +242,7 @@ mod tests {
             .server
             .post("/api/update_web_service_config")
             .authorization_bearer(&token)
-            .json(&json!({ "config": { "port": 3090, "autoStart": true } }))
+            .json(&json!({ "config": { "port": 3090 } }))
             .await;
         res.assert_status_ok();
         let saved: Value = res.json();
@@ -258,7 +258,7 @@ mod tests {
             .server
             .post("/api/update_web_service_config")
             .authorization_bearer("shared")
-            .json(&json!({ "config": { "token": "rotated", "port": 3090, "autoStart": true } }))
+            .json(&json!({ "config": { "token": "rotated", "port": 3090 } }))
             .await
             .assert_status_ok();
         direct
@@ -268,6 +268,78 @@ mod tests {
             .json(&json!({}))
             .await
             .assert_status_ok();
+    }
+
+    #[tokio::test]
+    async fn a_device_cannot_change_who_may_come_in() {
+        let direct = direct().await;
+        let (_, token) = register(&direct.server).await;
+        for name in [
+            "relay_set_srn_enabled",
+            "relay_set_srn_region",
+            "relay_add_own",
+            "relay_update_own",
+            "relay_start_pairing",
+            "relay_decide_approval",
+            "relay_reset_identity",
+            "cli_access_set_enabled",
+            "srn_instance_begin_login",
+            "srn_instance_complete",
+        ] {
+            let res = direct
+                .server
+                .post(&format!("/api/{name}"))
+                .authorization_bearer(&token)
+                .json(&json!({
+                    "enabled": true,
+                    "regionId": "kr",
+                    "link": "https://kr-1.relay.codeg.app",
+                    "id": "x",
+                    "holder": "h",
+                    "allow": true,
+                    "origin": "http://localhost",
+                    "code": "c",
+                    "state": "s",
+                }))
+                .await;
+            assert_eq!(res.status_code(), StatusCode::FORBIDDEN, "{name}");
+            let body: Value = res.json();
+            assert_eq!(
+                body["detail"],
+                crate::web::auth::SHARED_TOKEN_REQUIRED_DETAIL,
+                "{name}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_device_may_still_look_at_relay_access() {
+        let direct = direct().await;
+        let (_, token) = register(&direct.server).await;
+        for (name, body) in [
+            ("relay_get_status", json!({})),
+            ("relay_list_devices", json!({})),
+            ("relay_list_approvals", json!({})),
+            ("relay_cancel_pairing", json!({ "holder": "h" })),
+            ("cli_access_status", json!({})),
+        ] {
+            let res = direct
+                .server
+                .post(&format!("/api/{name}"))
+                .authorization_bearer(&token)
+                .json(&body)
+                .await;
+            // Whatever the outcome (the relay runtime may not run in a
+            // test), it is not the device being refused.
+            if res.status_code() == StatusCode::FORBIDDEN {
+                let body: Value = res.json();
+                assert_ne!(
+                    body["detail"],
+                    crate::web::auth::SHARED_TOKEN_REQUIRED_DETAIL,
+                    "{name}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

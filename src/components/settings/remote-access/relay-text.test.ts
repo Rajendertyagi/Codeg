@@ -6,6 +6,7 @@ import type {
   RelayStatus,
 } from "@/lib/remote-access/types"
 import { srnRegionStatus } from "@/lib/remote-access/testing"
+import enMessages from "@/i18n/messages/en.json"
 
 import {
   deviceKind,
@@ -15,7 +16,13 @@ import {
   onlineRelayLinks,
   ownRelayProblemOf,
   relayCommandErrorMessage,
-  tierText,
+  hostOf,
+  knownRelayCommandErrorMessage,
+  RELAY_COMMAND_ERROR_CODES,
+  RELAY_ERROR_CODES,
+  srnEnableErrorMessage,
+  srnAccountText,
+  srnIssueOf,
 } from "./relay-text"
 
 const t = (key: string, values?: Record<string, string | number>) =>
@@ -45,6 +52,7 @@ function status(links: RelayLinkStatus[], enabled = true): RelayStatus {
     srn: { signedIn: true, needsScope: false, displayName: null },
     links,
     maxOwnRelays: 5,
+    clockSkewSecs: null,
     onlineDevices: 0,
     pairing: null,
     srnRegion: srnRegionStatus(),
@@ -63,10 +71,81 @@ describe("relay-text", () => {
   it("translates a relay error code, and passes anything else through", () => {
     const limit = { code: "c", message: "m", detail: "srn_host_limit" }
     expect(relayCommandErrorMessage(limit, t)).toBe(
-      "relay.linkError.srn_host_limit"
+      "relay.commandError.srn_host_limit"
     )
     const other = relayCommandErrorMessage(new Error("boom"), t)
     expect(other).toBe('errors.generic:{"message":"boom"}')
+  })
+
+  it("has words for every code in every group that uses it", () => {
+    const { linkError, commandError, enableError } =
+      enMessages.RemoteAccessSettings.relay
+    for (const code of RELAY_ERROR_CODES) {
+      expect(code in linkError).toBe(true)
+      expect(code in commandError).toBe(true)
+      expect(code in enableError).toBe(true)
+    }
+    for (const code of RELAY_COMMAND_ERROR_CODES) {
+      expect(code in commandError).toBe(true)
+    }
+  })
+
+  it("says a relay identity that can't be read, retrying", () => {
+    const locked = link({
+      state: "error",
+      error: { code: "identity_unavailable", message: "keychain locked" },
+    })
+    expect(linkTone(locked)).toBe("error")
+    expect(linkStateText(locked, t)).toBe(
+      "relay.linkError.identity_unavailable"
+    )
+  })
+
+  it("leaves an unknown failure to the caller's own words", () => {
+    expect(knownRelayCommandErrorMessage(new Error("boom"), t)).toBe(null)
+    const busy = { code: "c", message: "m", detail: "relay_unavailable" }
+    expect(knownRelayCommandErrorMessage(busy, t)).toBe(
+      "relay.commandError.relay_unavailable"
+    )
+  })
+
+  it("translates the command-only codes and a thing no longer there", () => {
+    for (const detail of [
+      "srn_region_unknown",
+      "srn_region_retired",
+      "relay_unavailable",
+      "shared_token_required",
+    ]) {
+      const error = { code: "invalid_input", message: "m", detail }
+      expect(relayCommandErrorMessage(error, t)).toBe(
+        `relay.commandError.${detail}`
+      )
+    }
+    const gone = { code: "not_found", message: "relay device 3" }
+    expect(relayCommandErrorMessage(gone, t)).toBe(
+      "relay.commandError.not_found"
+    )
+  })
+
+  /** A failed turn-on is not a link that is retrying. */
+  it("says a failed turn-on of SpaceRing as such", () => {
+    const unreachable = {
+      code: "network_error",
+      message: "m",
+      detail: "unreachable",
+    }
+    expect(srnEnableErrorMessage(unreachable, t)).toBe(
+      "relay.enableError.unreachable"
+    )
+    const other = { code: "c", message: "m", detail: "other" }
+    expect(srnEnableErrorMessage(other, t)).toBe("relay.enableError.other")
+    const region = { code: "c", message: "m", detail: "srn_region_retired" }
+    expect(srnEnableErrorMessage(region, t)).toBe(
+      "relay.commandError.srn_region_retired"
+    )
+    expect(srnEnableErrorMessage(new Error("boom"), t)).toBe(
+      'errors.generic:{"message":"boom"}'
+    )
   })
 
   it("tones and words a link by its state", () => {
@@ -127,15 +206,63 @@ describe("relay-text", () => {
     expect(deviceKind("Mozilla/5.0 (Windows NT 10.0)")).toBe("computer")
   })
 
-  it("words a plan with its limits", () => {
-    expect(tierText(link(), t)).toBe(null)
+  it("words the account with the parts it has", () => {
+    expect(srnAccountText(status([]), link(), t)).toBe(null)
     const free = link({
       kind: "srn",
       tier: "free",
       limits: { hosts: 2, devices: 4, conns: 8, bps: 0 },
     })
-    expect(tierText(free, t)).toBe(
-      'relay.hosted.tierLimits:{"tier":"relay.hosted.tierFree","hosts":2,"devices":4}'
+    const named = {
+      ...status([free]),
+      srn: { signedIn: true, needsScope: false, displayName: "xggz" },
+    }
+    expect(srnAccountText(named, free, t)).toBe(
+      'xggz · relay.hosted.tierFree · relay.hosted.limits:{"hosts":2,"devices":4}'
     )
+  })
+
+  it("puts first what stops SpaceRing until the user acts", () => {
+    const srn = (overrides: Partial<RelayLinkStatus> = {}) =>
+      link({ id: "srn", kind: "srn", name: "SpaceRing", ...overrides })
+    const off = status([srn({ enabled: false })])
+    expect(srnIssueOf({ ...off, srn: { ...off.srn, signedIn: false } })).toBe(
+      null
+    )
+    const on = status([srn()])
+    expect(srnIssueOf(on)).toBe(null)
+    expect(srnIssueOf({ ...on, srn: { ...on.srn, signedIn: false } })).toEqual({
+      kind: "signIn",
+    })
+    expect(srnIssueOf({ ...on, srn: { ...on.srn, needsScope: true } })).toEqual(
+      { kind: "scope" }
+    )
+    expect(
+      srnIssueOf({
+        ...on,
+        srnRegion: srnRegionStatus({
+          selected: "xx",
+          selectedState: "missing",
+        }),
+      })
+    ).toEqual({ kind: "region" })
+    const removed = status([
+      srn({ state: "error", error: { code: "srn_host_removed", message: "" } }),
+    ])
+    expect(srnIssueOf(removed)).toEqual({
+      kind: "stopped",
+      code: "srn_host_removed",
+    })
+    // Still retrying: not the user's to fix.
+    const retrying = status([
+      srn({ state: "connecting", error: { code: "unreachable", message: "" } }),
+    ])
+    expect(srnIssueOf(retrying)).toBe(null)
+  })
+
+  it("shows an address by its host", () => {
+    expect(hostOf("https://relay.example.com")).toBe("relay.example.com")
+    expect(hostOf("http://192.168.1.10:3080")).toBe("192.168.1.10:3080")
+    expect(hostOf("not a url")).toBe("not a url")
   })
 })

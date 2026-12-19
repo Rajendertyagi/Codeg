@@ -13,7 +13,7 @@ const HOST_B = "bbbbbbbbbbbbbbbbbbbbbbbbba"
 
 describe("pageHostId", () => {
   it("reads a host id from the first label", () => {
-    expect(pageHostId(`${HOST_A}.cn.relay.spacering.net`)).toBe(HOST_A)
+    expect(pageHostId(`${HOST_A}.cn.relay.codeg.app`)).toBe(HOST_A)
     expect(pageHostId(`${HOST_A.toUpperCase()}.cn.relay.example`)).toBe(HOST_A)
   })
 
@@ -30,7 +30,7 @@ describe("pageHostId", () => {
 
 describe("pageAcceptsHost", () => {
   it("binds a per-computer page to its computer", () => {
-    const page = `${HOST_A}.cn.relay.spacering.net`
+    const page = `${HOST_A}.cn.relay.codeg.app`
     expect(pageAcceptsHost(page, HOST_A)).toBe(true)
     expect(pageAcceptsHost(page, HOST_B)).toBe(false)
   })
@@ -52,8 +52,26 @@ describe("pastedPairingFragment", () => {
       `${page}${fragment}`,
       `HTTPS://Relay.Example.com:443/${fragment}`,
     ]) {
-      expect(pastedPairingFragment(link, page)).toEqual({ ok: true, fragment })
+      expect(pastedPairingFragment(link, page)).toEqual({
+        ok: true,
+        fragment,
+        locale: null,
+      })
     }
+  })
+
+  it("takes the language a link names", () => {
+    expect(pastedPairingFragment(`${page}/?hl=zh-cn${fragment}`, page)).toEqual(
+      { ok: true, fragment, locale: "zh-CN" }
+    )
+    expect(pastedPairingFragment(`${page}/?hl=xx${fragment}`, page)).toEqual({
+      ok: true,
+      fragment,
+      locale: null,
+    })
+    expect(
+      pastedPairingFragment(`https://other.example.com/?hl=en${fragment}`, page)
+    ).toEqual({ ok: false, reason: "origin" })
   })
 
   it("refuses another origin", () => {

@@ -2,12 +2,25 @@
  * What the Device remembers about its pairing: the Host it may resume and
  * its own long-term Noise key.
  *
- * The device key is generated once per Shell origin and reused across
- * pairings (the Host identifies a device by its Noise public key). Its
- * private half is a non-extractable `CryptoKey`, so even script on this
- * origin can use it but never read it.
+ * The device key belongs to one Host: it is generated the first time this
+ * origin pairs with that Host and reused when it pairs with it again (the
+ * Host identifies a device by its Noise public key). A self-hosted relay's
+ * page keeps one Host at a time; pairing another one there uses a key of
+ * its own, so the two computers never see the same device key, and the
+ * replaced Host's key is dropped with its pairing.
+ *
+ * At rest the private key is plain bytes (see `StoredDeviceKey`): script on
+ * this origin can read it, as it can read the device token next to it. The
+ * exposure is that of a direct-access token kept by a browser: whoever runs
+ * script on this origin can act as this device until it is removed on the
+ * computer.
  */
-import { generateX25519, type X25519KeyPair } from "../proto/keys.ts"
+import {
+  exportRawPrivate,
+  generateX25519,
+  x25519FromPrivate,
+  type X25519KeyPair,
+} from "../proto/keys.ts"
 import { kvBackend } from "./db.ts"
 
 export interface HostRecord {
@@ -25,7 +38,6 @@ export interface HostRecord {
 }
 
 const HOST_KEY = "current"
-const DEVICE_KEY = "device"
 
 function isRelayList(value: unknown): value is { id: string; url: string }[] {
   return (
@@ -119,7 +131,9 @@ export async function saveHostReplacing(
 }
 
 /**
- * Drops the Host record; the device key stays for the next pairing. With
+ * Drops the Host record; its device key stays, should the same Host be
+ * paired again (`pair()` drops it when another Host's pairing replaces
+ * this one). With
  * `pairing`, only while the stored record is still that pairing (one
  * transaction): another tab may have paired again since this one read it.
  * Resolves with whether a record was dropped.
@@ -179,54 +193,79 @@ export async function updateHostName(
   await patchHost(hostId, tag, { hostName })
 }
 
+/**
+ * The device key at rest: the raw private key, readable by any script on
+ * this origin. Not a `CryptoKey`: WebKit stores an X25519 `CryptoKey` in
+ * IndexedDB but cannot read it back, so a Safari device would get a new key
+ * (and be unknown to its computer) on every page load. In memory it is
+ * imported non-extractable.
+ */
 interface StoredDeviceKey {
-  privateKey: CryptoKey
-  publicKey: Uint8Array
+  privateRaw: Uint8Array
+}
+
+/** The `keys` entry of the device key for `hostId`. */
+function deviceKeyName(hostId: string): string {
+  return `device:${hostId}`
 }
 
 function isStoredDeviceKey(value: unknown): value is StoredDeviceKey {
   if (typeof value !== "object" || value === null) return false
-  const k = value as Record<string, unknown>
-  return (
-    typeof CryptoKey !== "undefined" &&
-    k.privateKey instanceof CryptoKey &&
-    k.publicKey instanceof Uint8Array &&
-    k.publicKey.length === 32
+  const raw = (value as Record<string, unknown>).privateRaw
+  return raw instanceof Uint8Array && raw.length === 32
+}
+
+const deviceKeyPromises = new Map<string, Promise<X25519KeyPair>>()
+
+/**
+ * This device's static X25519 key for `hostId`, created on first use.
+ * Concurrent callers (and concurrent tabs) end up with the same key.
+ */
+export function getDeviceKey(hostId: string): Promise<X25519KeyPair> {
+  let promise = deviceKeyPromises.get(hostId)
+  if (!promise) {
+    const loading = loadOrCreateDeviceKey(deviceKeyName(hostId))
+    deviceKeyPromises.set(hostId, loading)
+    // A failure (e.g. no X25519 in this browser) must not stick forever.
+    loading.catch(() => {
+      if (deviceKeyPromises.get(hostId) === loading) {
+        deviceKeyPromises.delete(hostId)
+      }
+    })
+    promise = loading
+  }
+  return promise
+}
+
+async function loadOrCreateDeviceKey(name: string): Promise<X25519KeyPair> {
+  const kv = await kvBackend()
+  const existing = await kv.get<unknown>("keys", name)
+  if (isStoredDeviceKey(existing)) return x25519FromPrivate(existing.privateRaw)
+  const fresh: StoredDeviceKey = {
+    privateRaw: await exportRawPrivate((await generateX25519(true)).privateKey),
+  }
+  let stored: unknown = fresh
+  if (existing !== undefined) {
+    // Unreadable leftovers: replace them rather than keep failing.
+    await kv.put("keys", name, fresh)
+  } else {
+    stored = await kv.putIfAbsent<unknown>("keys", name, fresh)
+  }
+  return x25519FromPrivate(
+    isStoredDeviceKey(stored) ? stored.privateRaw : fresh.privateRaw
   )
 }
 
-let deviceKeyPromise: Promise<X25519KeyPair> | null = null
-
 /**
- * The device's static X25519 key, created on first use. Concurrent callers
- * (and concurrent tabs) end up with the same key.
+ * Drops the device key for `hostId`: its pairing was replaced by another
+ * Host's, and pairing that Host again later is a new device anyway.
  */
-export function getDeviceKey(): Promise<X25519KeyPair> {
-  if (!deviceKeyPromise) {
-    deviceKeyPromise = loadOrCreateDeviceKey()
-    // A failure (e.g. no X25519 in this browser) must not stick forever.
-    deviceKeyPromise.catch(() => {
-      deviceKeyPromise = null
-    })
-  }
-  return deviceKeyPromise
+export async function forgetDeviceKey(hostId: string): Promise<void> {
+  deviceKeyPromises.delete(hostId)
+  await (await kvBackend()).delete("keys", deviceKeyName(hostId))
 }
 
-async function loadOrCreateDeviceKey(): Promise<X25519KeyPair> {
-  const kv = await kvBackend()
-  const existing = await kv.get<unknown>("keys", DEVICE_KEY)
-  if (isStoredDeviceKey(existing)) return existing
-  const fresh = await generateX25519(false)
-  if (existing !== undefined) {
-    // Unreadable leftovers: replace them rather than keep failing.
-    await kv.put("keys", DEVICE_KEY, fresh)
-    return fresh
-  }
-  const stored = await kv.putIfAbsent<unknown>("keys", DEVICE_KEY, fresh)
-  return isStoredDeviceKey(stored) ? stored : fresh
-}
-
-/** Forgets the cached key promise (tests that swap the backend). */
+/** Forgets the cached key promises (tests that swap the backend). */
 export function resetDeviceKeyCache(): void {
-  deviceKeyPromise = null
+  deviceKeyPromises.clear()
 }

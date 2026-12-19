@@ -30,7 +30,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 use tokio_util::sync::CancellationToken;
 
-use super::state::{Consumed, HttpIn, Pick, State, StreamKind};
+use super::state::{Consumed, HttpIn, Pick, SharedBudget, State, StreamKind};
 use super::{spawn_with_config, RelayDeviceId, Tunnel, TunnelConfig, TunnelOptions, DATA_CHUNK};
 
 const TOKEN: &str = "internal-test-token";
@@ -49,6 +49,18 @@ fn router() -> Router {
         .route("/api/echo", post(echo_body))
         .route("/api/big", get(big))
         .route("/api/empty", get(|| async { StatusCode::NO_CONTENT }))
+        .route(
+            "/api/gzipped",
+            get(|| async {
+                (
+                    [
+                        (hdr::CONTENT_TYPE, "text/plain"),
+                        (hdr::CONTENT_ENCODING, "gzip"),
+                    ],
+                    "not really gzip",
+                )
+            }),
+        )
         .route(
             "/api/redirect",
             get(|| async {
@@ -471,7 +483,7 @@ async fn request_headers_are_filtered_and_the_bridge_authenticates() {
         ("Accept", "application/json"),
         ("X-Codeg-Client", "shell"),
         ("Host", "evil.example"),
-        ("Accept-Encoding", "gzip, br"),
+        ("Accept-Encoding", "br"),
         ("X-Forwarded-For", "203.0.113.9"),
     ];
     t.device
@@ -500,6 +512,64 @@ async fn request_headers_are_filtered_and_the_bridge_authenticates() {
     );
     assert!(!seen.contains_key("cookie"));
     assert!(!seen.contains_key("x-forwarded-for"));
+}
+
+#[tokio::test]
+async fn the_device_may_ask_for_gzip_and_nothing_else() {
+    let mut t = start(TunnelConfig::default(), true).await;
+    let cases: [(&[(&str, &str)], &str); 5] = [
+        (&[("Accept-Encoding", "gzip, br")], "gzip"),
+        (&[("Accept-Encoding", "GZIP;q=0.5")], "gzip"),
+        (&[("Accept-Encoding", "gzip;q=0")], "identity"),
+        (&[("Accept-Encoding", "br, zstd")], "identity"),
+        // Part of an encoded body is no part of the file.
+        (
+            &[("Accept-Encoding", "gzip"), ("Range", "bytes=0-1")],
+            "identity",
+        ),
+    ];
+    for (i, (headers, expected)) in cases.into_iter().enumerate() {
+        let id = 1 + 2 * i as u32;
+        t.device
+            .http(id, "GET", "/api/headers", headers, None)
+            .await;
+        let (head, body) = t.device.response(id).await;
+        assert_eq!(head.status, 200);
+        let seen: HashMap<String, String> = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            seen.get("accept-encoding").map(String::as_str),
+            Some(expected),
+            "{headers:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_gzip_encoding_passes_back_only_when_it_was_asked_for() {
+    let mut t = start(TunnelConfig::default(), true).await;
+    t.device
+        .http(
+            1,
+            "GET",
+            "/api/gzipped",
+            &[("Accept-Encoding", "gzip")],
+            None,
+        )
+        .await;
+    let (head, _) = t.device.response(1).await;
+    assert_eq!(header(&head, "content-encoding"), Some("gzip"));
+
+    t.device.http(3, "GET", "/api/gzipped", &[], None).await;
+    let (head, _) = t.device.response(3).await;
+    assert_eq!(header(&head, "content-encoding"), None);
+
+    // Only gzip, even when asked for it.
+    t.device
+        .http(5, "GET", "/api/hello", &[("Accept-Encoding", "gzip")], None)
+        .await;
+    let (head, body) = t.device.response(5).await;
+    assert_eq!(body, b"hello");
+    assert_eq!(header(&head, "content-encoding"), None);
 }
 
 #[tokio::test]
@@ -735,7 +805,13 @@ async fn streams_over_the_limit_are_refused_and_the_tunnel_goes_on() {
 }
 
 fn bare_state(consumed: mpsc::UnboundedSender<Consumed>) -> State {
-    State::new(consumed, MAX_WS_MESSAGE, MAX_TUNNEL_REASSEMBLY, 16)
+    State::new(
+        consumed,
+        MAX_WS_MESSAGE,
+        MAX_TUNNEL_REASSEMBLY,
+        std::sync::Arc::new(SharedBudget::new(MAX_TUNNEL_REASSEMBLY)),
+        16,
+    )
 }
 
 fn http_kind() -> StreamKind {
@@ -999,6 +1075,67 @@ async fn partial_messages_over_the_tunnel_budget_close_the_tunnel() {
         .send(Frame::data(3, Flags::BINARY, vec![0; 60_000]))
         .await;
     assert_eq!(t.device.close_code().await, 4413);
+}
+
+#[tokio::test]
+async fn the_tunnels_together_stay_within_the_shared_budget() {
+    let shared = std::sync::Arc::new(SharedBudget::new(100_000));
+    let config = TunnelConfig {
+        shared_reassembly: shared.clone(),
+        ..TunnelConfig::default()
+    };
+    let mut first = start(config.clone(), true).await;
+    let mut second = start(config, true).await;
+    first.device.open_events(1).await;
+    second.device.open_events(1).await;
+    first
+        .device
+        .send(Frame::data(1, Flags::BINARY, vec![0; 60_000]))
+        .await;
+    // The first tunnel holds its partial message …
+    let deadline = Instant::now() + WAIT;
+    while shared.used() < 60_000 {
+        assert!(Instant::now() < deadline, "the first partial was not held");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // … so the second one, within its own limit, finds the budget used up.
+    second
+        .device
+        .send(Frame::data(1, Flags::BINARY, vec![0; 60_000]))
+        .await;
+    assert_eq!(second.device.close_code().await, 4413);
+    // The first goes on, and gives everything back when it ends.
+    first.device.http(3, "GET", "/api/hello", &[], None).await;
+    assert_eq!(first.device.response(3).await.0.status, 200);
+    first.tunnel.close(1000, "done");
+    first.tunnel.closed().await;
+    assert_eq!(shared.used(), 0);
+}
+
+#[tokio::test]
+async fn a_tunnel_is_proven_by_the_first_frame_that_decrypts() {
+    let mut t = start(TunnelConfig::default(), true).await;
+    assert!(!t.tunnel.proven());
+    t.device.send(Frame::ping(1u64.to_be_bytes())).await;
+    assert!(tokio::time::timeout(WAIT, t.tunnel.wait_proven())
+        .await
+        .unwrap());
+    assert!(t.tunnel.proven());
+}
+
+#[tokio::test]
+async fn a_tunnel_that_ends_unproven_says_so() {
+    let mut t = start(TunnelConfig::default(), true).await;
+    // Garbage that does not decrypt: the tunnel closes, never proven.
+    t.device
+        .ws
+        .send(Message::Binary(vec![0u8; 64].into()))
+        .await
+        .unwrap();
+    assert!(!tokio::time::timeout(WAIT, t.tunnel.wait_proven())
+        .await
+        .unwrap());
+    assert!(!t.tunnel.proven());
 }
 
 // ---------------------------------------------------------------- transport

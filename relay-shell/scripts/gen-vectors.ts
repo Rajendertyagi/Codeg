@@ -18,29 +18,38 @@ import {
   buildPairingLink,
   bytesEqual,
   ctrlFrame,
+  decodeFrame,
   ed25519FromSeed,
   ed25519Jwk,
+  ed25519Sign,
   encodeFrame,
   hexDecode,
   hexEncode,
   hkdf,
   hostIdFromPk,
+  isHostId,
   NoiseInitiator,
   noisePrologue,
   NoiseResponder,
   normalizeOrigin,
   pairingPsk,
+  parseMsg1Pair,
+  parseMsg1Resume,
+  parseMsg2,
   parsePairingLink,
   sasCode,
+  serializeMsg2,
   sha256,
   signJws,
   signNoiseBinding,
   signPop,
   signRegister,
+  u32be,
   utf8Encode,
   verifyNoiseBinding,
   verifyPop,
   verifyRelayToken,
+  x25519,
   x25519FromPrivate,
   type CtrlMessage,
   type Ed25519KeyPair,
@@ -48,6 +57,7 @@ import {
   type JsonObject,
   type Jwks,
   type LinkRelay,
+  type Msg2,
   type NoisePattern,
   type OpCode,
   type PairingLinkPayload,
@@ -71,9 +81,18 @@ interface Inputs {
     payloadRule?: { len: number }
     expectLength: number
   }[]
+  frameInvalid: {
+    name: string
+    header: { op: number; flags: number; stream: number; len: number }
+    size: number
+  }[]
+  b64u: { valid: string[]; invalid: string[] }
+  hostIdInvalid: string[]
   pop: { ed25519Seed: string; origin: string; nonce: string }[]
   register: { ed25519Seed: string; srn: string; ts: number }[]
   noiseBinding: { ed25519Seed: string; hostNoiseStaticPriv: string }[]
+  noiseBindingInvalid: NoiseBindingInvalidCase[]
+  x25519LowOrder: string[]
   pairingLink: {
     shellOrigin: string
     hostEd25519Seed: string
@@ -91,10 +110,13 @@ interface Inputs {
     cases: {
       name: string
       header?: JsonObject
+      dropHeader?: string[]
       claims?: JsonObject
+      padClaim?: number
       signWith?: string
       tamper?: "signature" | "claims"
       unsigned?: boolean
+      pad?: "header" | "claims" | "signature"
       now: number
       expect: string | null
     }[]
@@ -102,13 +124,16 @@ interface Inputs {
   noise: {
     pattern: NoisePattern
     prologue: { hostId: string; connId: string }
+    /** The Host identity; msg2 carries its public key and `noiseSig`. */
+    hostEd25519Seed: string
     pairingSecret: string | null
     initStaticPriv: string
     initEphemeralPriv: string
     respStaticPriv: string
     respEphemeralPriv: string
     msg1Payload: unknown
-    msg2Payload: unknown
+    /** msg2 without `hostPk` and `noiseSig`, which are derived. */
+    msg2Payload: Omit<Msg2, "hostPk" | "noiseSig">
     transport: {
       dir: "i2r" | "r2i"
       rekeyBefore: boolean
@@ -118,6 +143,13 @@ interface Inputs {
     }[]
   }[]
 }
+
+type NoiseBindingInvalidCase =
+  | "host-id-of-other-identity"
+  | "signed-by-other-identity"
+  | "other-noise-key"
+  | "flipped-signature"
+  | "short-signature"
 
 function check(cond: boolean, what: string): asserts cond {
   if (!cond) throw new Error(`vector generation failed: ${what}`)
@@ -224,6 +256,51 @@ function genFrame(inputs: Inputs) {
   })
 }
 
+/** Headers and sizes `decodeFrame` must refuse. */
+function genFrameInvalid(inputs: Inputs) {
+  return inputs.frameInvalid.map((c) => {
+    const full = new Uint8Array(Math.max(c.size, 10))
+    full[0] = c.header.op
+    full[1] = c.header.flags
+    full.set(u32be(c.header.stream), 2)
+    full.set(u32be(c.header.len), 6)
+    const plaintext = full.slice(0, c.size)
+    let rejected = false
+    try {
+      decodeFrame(plaintext)
+    } catch {
+      rejected = true
+    }
+    check(rejected, `frame ${c.name} must be rejected`)
+    return { name: c.name, plaintext: hexEncode(plaintext) }
+  })
+}
+
+function genB64u(inputs: Inputs) {
+  const valid = inputs.b64u.valid.map((text) => {
+    const bytes = b64uDecode(text)
+    check(b64uEncode(bytes) === text, `b64u ${text} round trip`)
+    return { text, hex: hexEncode(bytes) }
+  })
+  for (const text of inputs.b64u.invalid) {
+    let rejected = false
+    try {
+      b64uDecode(text)
+    } catch {
+      rejected = true
+    }
+    check(rejected, `b64u ${JSON.stringify(text)} must be rejected`)
+  }
+  return { valid, invalid: inputs.b64u.invalid }
+}
+
+function genHostIdInvalid(inputs: Inputs) {
+  for (const text of inputs.hostIdInvalid) {
+    check(!isHostId(text), `hostId ${JSON.stringify(text)} must be rejected`)
+  }
+  return inputs.hostIdInvalid
+}
+
 async function genPop(inputs: Inputs) {
   const out = []
   for (const c of inputs.pop) {
@@ -278,6 +355,81 @@ async function genNoiseBinding(inputs: Inputs) {
   return out
 }
 
+/**
+ * msg2 identity checks that must fail, built from the first two
+ * `noiseBinding` entries (A, B). A msg2 is accepted only when `noiseSig`
+ * verifies under `hostPk` over `hostNoisePk` and `hostIdFromPk(hostPk)` is
+ * the host id the device expects.
+ */
+async function genNoiseBindingInvalid(inputs: Inputs) {
+  check(inputs.noiseBinding.length >= 2, "two noiseBinding entries")
+  const parties = []
+  for (const c of inputs.noiseBinding.slice(0, 2)) {
+    const key = await ed25519FromSeed(hexDecode(c.ed25519Seed))
+    const noise = await x25519FromPrivate(hexDecode(c.hostNoiseStaticPriv))
+    parties.push({ key, noise: noise.publicKey })
+  }
+  const [a, b] = parties
+  const hostIdA = await hostIdFromPk(a.key.publicKey)
+  const sigA = await signNoiseBinding(a.key.privateKey, a.noise)
+  const out = []
+  for (const name of inputs.noiseBindingInvalid) {
+    let hostPk = a.key.publicKey
+    let hostNoisePk = a.noise
+    let sig = sigA
+    switch (name) {
+      case "host-id-of-other-identity":
+        hostPk = b.key.publicKey
+        hostNoisePk = b.noise
+        sig = await signNoiseBinding(b.key.privateKey, b.noise)
+        break
+      case "signed-by-other-identity":
+        sig = await signNoiseBinding(b.key.privateKey, a.noise)
+        break
+      case "other-noise-key":
+        hostNoisePk = b.noise
+        break
+      case "flipped-signature":
+        sig = sigA.slice()
+        sig[0] ^= 0x01
+        break
+      case "short-signature":
+        sig = sigA.slice(0, 63)
+        break
+    }
+    const accepted =
+      (await verifyNoiseBinding(hostPk, hostNoisePk, sig)) &&
+      (await hostIdFromPk(hostPk)) === hostIdA
+    check(!accepted, `noise binding case ${name} must be rejected`)
+    out.push({
+      name,
+      hostId: hostIdA,
+      hostPk: hexEncode(hostPk),
+      hostNoisePk: hexEncode(hostNoisePk),
+      sig: hexEncode(sig),
+    })
+  }
+  return out
+}
+
+/** Every listed point must fail an X25519 agreement. */
+async function genX25519LowOrder(inputs: Inputs) {
+  check(inputs.noise.length > 0, "a noise entry")
+  const probe = await x25519FromPrivate(
+    hexDecode(inputs.noise[0].initStaticPriv)
+  )
+  for (const point of inputs.x25519LowOrder) {
+    let rejected = false
+    try {
+      await x25519(probe.privateKey, hexDecode(point))
+    } catch {
+      rejected = true
+    }
+    check(rejected, `X25519 low-order point ${point} must be rejected`)
+  }
+  return inputs.x25519LowOrder
+}
+
 async function genPairingLink(inputs: Inputs) {
   const out = []
   for (const c of inputs.pairingLink) {
@@ -316,12 +468,20 @@ async function genJws(inputs: Inputs) {
   const out = []
   for (const c of inputs.jws.cases) {
     const header: JsonObject = { ...inputs.jws.baseHeader, ...c.header }
+    for (const field of c.dropHeader ?? []) delete header[field]
     const claims: JsonObject = { ...inputs.jws.baseClaims, ...c.claims }
+    if (c.padClaim !== undefined) claims.pad = "x".repeat(c.padClaim)
     const signer = keys.get(c.signWith ?? String(header.kid))
     check(signer !== undefined, `JWS case ${c.name}: signing key`)
     let token = await signJws(header, claims, signer.privateKey)
     const [h, p, s] = token.split(".")
-    if (c.unsigned) {
+    if (c.pad === "header" || c.pad === "claims") {
+      const input = c.pad === "header" ? `${h}=.${p}` : `${h}.${p}=`
+      const sig = await ed25519Sign(signer.privateKey, utf8Encode(input))
+      token = `${input}.${b64uEncode(sig)}`
+    } else if (c.pad === "signature") {
+      token = `${token}=`
+    } else if (c.unsigned) {
       token = `${h}.${p}.`
     } else if (c.tamper === "signature") {
       const sig = b64uDecode(s)
@@ -376,8 +536,32 @@ async function genNoise(inputs: Inputs) {
       psk,
       ephemeral: hexDecode(c.respEphemeralPriv),
     })
+    const host = await ed25519FromSeed(hexDecode(c.hostEd25519Seed))
+    check(
+      (await hostIdFromPk(host.publicKey)) === c.prologue.hostId,
+      "prologue host id is the Host identity's"
+    )
     const msg1Payload = payloadBytes(c.msg1Payload)
-    const msg2Payload = payloadBytes(c.msg2Payload)
+    const msg1Text = JSON.stringify(c.msg1Payload)
+    if (c.pattern === "IKpsk1") parseMsg1Pair(msg1Text)
+    else parseMsg1Resume(msg1Text)
+    const msg2Text = serializeMsg2({
+      ...c.msg2Payload,
+      hostPk: b64uEncode(host.publicKey),
+      noiseSig: b64uEncode(
+        await signNoiseBinding(host.privateKey, respStatic.publicKey)
+      ),
+    })
+    const msg2 = parseMsg2(msg2Text)
+    check(
+      await verifyNoiseBinding(
+        b64uDecode(msg2.hostPk),
+        respStatic.publicKey,
+        b64uDecode(msg2.noiseSig)
+      ),
+      "msg2 noiseSig"
+    )
+    const msg2Payload = utf8Encode(msg2Text)
     const msg1 = await initiator.writeMessage1(msg1Payload)
     const read1 = await responder.readMessage1(msg1)
     check(bytesEqual(read1.payload, msg1Payload), "msg1 payload")
@@ -445,6 +629,7 @@ async function main(): Promise<void> {
   const text = readFileSync(join(dir, "inputs.json"), "utf8")
   const inputs = JSON.parse(text) as Inputs
   const origin = genOrigin(inputs)
+  const b64u = genB64u(inputs)
   const vectors = {
     version: 1,
     hostId: await genHostId(inputs),
@@ -454,9 +639,17 @@ async function main(): Promise<void> {
     // Not in the base format: inputs every implementation must reject.
     originInvalid: origin.invalid,
     frame: genFrame(inputs),
+    // Not in the base format: inputs every implementation must reject (and
+    // b64u strings with their decoding).
+    frameInvalid: genFrameInvalid(inputs),
+    b64u: b64u.valid,
+    b64uInvalid: b64u.invalid,
+    hostIdInvalid: genHostIdInvalid(inputs),
     pop: await genPop(inputs),
     register: await genRegister(inputs),
     noiseBinding: await genNoiseBinding(inputs),
+    noiseBindingInvalid: await genNoiseBindingInvalid(inputs),
+    x25519LowOrder: await genX25519LowOrder(inputs),
     pairingLink: await genPairingLink(inputs),
     jws: await genJws(inputs),
     noise: await genNoise(inputs),

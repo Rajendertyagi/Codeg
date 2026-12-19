@@ -10,6 +10,8 @@ import { fileURLToPath } from "node:url"
 import { describe, expect, it } from "vitest"
 
 import {
+  b64uDecode,
+  b64uEncode,
   buildPairingLink,
   decodeFrame,
   ed25519FromSeed,
@@ -18,9 +20,11 @@ import {
   hexEncode,
   hkdf,
   hostIdFromPk,
+  isHostId,
   NoiseInitiator,
   NoiseResponder,
   normalizeOrigin,
+  parseMsg2,
   parsePairingLink,
   sasCode,
   signNoiseBinding,
@@ -30,6 +34,7 @@ import {
   verifyPop,
   verifyRegister,
   verifyRelayToken,
+  x25519,
   x25519FromPrivate,
   type JsonObject,
   type Jwks,
@@ -52,6 +57,10 @@ interface Vectors {
     payload: string
     encoded: string
   }[]
+  frameInvalid: { name: string; plaintext: string }[]
+  b64u: { text: string; hex: string }[]
+  b64uInvalid: string[]
+  hostIdInvalid: string[]
   pop: { ed25519Seed: string; origin: string; nonce: string; sig: string }[]
   register: {
     ed25519Seed: string
@@ -61,6 +70,14 @@ interface Vectors {
     sig: string
   }[]
   noiseBinding: { ed25519Seed: string; hostNoisePk: string; sig: string }[]
+  noiseBindingInvalid: {
+    name: string
+    hostId: string
+    hostPk: string
+    hostNoisePk: string
+    sig: string
+  }[]
+  x25519LowOrder: string[]
   pairingLink: { link: string; payload: PairingLinkPayload }[]
   jws: {
     jwks: Jwks
@@ -116,9 +133,15 @@ describe("shared test vectors", () => {
       V.origin,
       V.originInvalid,
       V.frame,
+      V.frameInvalid,
+      V.b64u,
+      V.b64uInvalid,
+      V.hostIdInvalid,
       V.pop,
       V.register,
       V.noiseBinding,
+      V.noiseBindingInvalid,
+      V.x25519LowOrder,
       V.pairingLink,
       V.jws,
       V.noise,
@@ -131,6 +154,20 @@ describe("shared test vectors", () => {
   it("hostId", async () => {
     for (const v of V.hostId) {
       expect(await hostIdFromPk(hexDecode(v.ed25519Pk))).toBe(v.hostId)
+      expect(isHostId(v.hostId)).toBe(true)
+    }
+    for (const text of V.hostIdInvalid) {
+      expect(isHostId(text), JSON.stringify(text)).toBe(false)
+    }
+  })
+
+  it("b64u", () => {
+    for (const v of V.b64u) {
+      expect(hexEncode(b64uDecode(v.text))).toBe(v.hex)
+      expect(b64uEncode(hexDecode(v.hex))).toBe(v.text)
+    }
+    for (const text of V.b64uInvalid) {
+      expect(() => b64uDecode(text), JSON.stringify(text)).toThrow()
     }
   })
 
@@ -168,6 +205,9 @@ describe("shared test vectors", () => {
       expect(hexEncode(encodeFrame(frame))).toBe(v.encoded)
       expect(decodeFrame(hexDecode(v.encoded))).toEqual(frame)
     }
+    for (const v of V.frameInvalid) {
+      expect(() => decodeFrame(hexDecode(v.plaintext)), v.name).toThrow()
+    }
   })
 
   it("pop", async () => {
@@ -202,6 +242,35 @@ describe("shared test vectors", () => {
       const pk = key.publicKey
       const ok = await verifyNoiseBinding(pk, noisePk, hexDecode(v.sig))
       expect(ok).toBe(true)
+    }
+    for (const v of V.noiseBindingInvalid) {
+      const pk = hexDecode(v.hostPk)
+      const noisePk = hexDecode(v.hostNoisePk)
+      const accepted =
+        (await verifyNoiseBinding(pk, noisePk, hexDecode(v.sig))) &&
+        (await hostIdFromPk(pk)) === v.hostId
+      expect(accepted, v.name).toBe(false)
+    }
+  })
+
+  it("x25519LowOrder", async () => {
+    const v = V.noise[0]
+    const probe = await x25519FromPrivate(hexDecode(v.initStaticPriv))
+    const psk = v.psk === null ? null : hexDecode(v.psk)
+    for (const point of V.x25519LowOrder) {
+      const bad = hexDecode(point)
+      await expect(x25519(probe.privateKey, bad), point).rejects.toThrow()
+      // As the Device's ephemeral key, which leads msg1 in the clear.
+      const responder = await NoiseResponder.create({
+        pattern: v.pattern,
+        prologue: hexDecode(v.prologue),
+        staticKey: hexDecode(v.respStaticPriv),
+        psk,
+        ephemeral: hexDecode(v.respEphemeralPriv),
+      })
+      const msg1 = hexDecode(v.msg1)
+      msg1.set(bad, 0)
+      await expect(responder.readMessage1(msg1), point).rejects.toThrow()
     }
   })
 
@@ -257,6 +326,15 @@ describe("shared test vectors", () => {
       expect(hexEncode(resp.message)).toBe(v.msg2)
       const init = await initiator.readMessage2(resp.message)
       expect(hexEncode(init.payload)).toBe(v.msg2Payload)
+      // A whole msg2: its identity signs the Noise key the handshake ran with.
+      const msg2 = parseMsg2(new TextDecoder().decode(init.payload))
+      expect(
+        await verifyNoiseBinding(
+          b64uDecode(msg2.hostPk),
+          respStatic.publicKey,
+          b64uDecode(msg2.noiseSig)
+        )
+      ).toBe(true)
       expect(hexEncode(init.handshakeHash)).toBe(v.handshakeHash)
       expect(hexEncode(resp.handshakeHash)).toBe(v.handshakeHash)
 
