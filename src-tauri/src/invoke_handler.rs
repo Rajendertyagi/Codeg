@@ -167,6 +167,7 @@ mod group_02 {
         crate::commands::conversations::update_conversation_status,
         crate::commands::conversations::update_conversation_title,
         crate::commands::conversations::update_conversation_pinned,
+        crate::commands::conversations::mark_conversation_read,
         crate::commands::conversations::delete_conversation,
         crate::commands::conversations::move_conversations,
         crate::commands::assistants::assistant_list,
@@ -605,7 +606,7 @@ mod group_13 {
     }
 }
 
-/// `crate::commands::acp`
+/// `crate::commands::acp`, `crate::commands::inbox`
 mod group_14 {
     command_group! {
         crate::commands::acp::acp_preflight,
@@ -629,6 +630,7 @@ mod group_14 {
         crate::commands::acp::acp_disconnect,
         crate::commands::acp::acp_touch_connection,
         crate::commands::acp::acp_list_connections,
+        crate::commands::inbox::get_inbox_summary,
         crate::commands::acp::acp_get_session_snapshot,
         crate::commands::acp::acp_get_session_snapshot_by_conversation,
         crate::commands::acp::acp_find_connection_for_conversation,
@@ -948,6 +950,7 @@ mod group_22 {
         crate::commands::file_io::save_pasted_attachment,
         crate::commands::clipboard::copy_files_to_clipboard,
         crate::commands::clipboard::read_clipboard_files,
+        crate::commands::clipboard::read_primary_selection,
         crate::commands::config_sync::config_sync_export_file,
         crate::commands::config_sync::config_sync_peek_file,
         crate::commands::config_sync::config_sync_import_file,
@@ -1084,6 +1087,8 @@ mod relay {
         crate::commands::relay::relay_set_srn_region,
         crate::commands::relay::relay_refresh_srn_regions,
         crate::commands::relay::relay_measure_srn_regions,
+        crate::commands::relay::relay_get_srn_account_auto_approve,
+        crate::commands::relay::relay_set_srn_account_auto_approve,
         crate::commands::relay::relay_add_own,
         crate::commands::relay::relay_update_own,
         crate::commands::relay::relay_remove_own,
@@ -1105,6 +1110,10 @@ mod direct {
         crate::commands::direct_devices::direct_devices_list,
         crate::commands::direct_devices::direct_devices_remove,
         crate::commands::direct_devices::direct_devices_remove_all,
+        crate::commands::direct_devices::direct_devices_pairing_start,
+        crate::commands::direct_devices::direct_devices_pairing_cancel,
+        crate::commands::direct_devices::direct_devices_list_approvals,
+        crate::commands::direct_devices::direct_devices_decide_approval,
     }
 }
 

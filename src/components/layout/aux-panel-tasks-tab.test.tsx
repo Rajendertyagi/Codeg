@@ -317,6 +317,13 @@ describe("TasksAuxTab", () => {
       screen.getByText(enMessages.Folder.auxPanel.noFolderTitle)
     ).toBeInTheDocument()
   })
+
+  it("keeps its actions in its own band", () => {
+    mount()
+    expect(
+      screen.getByRole("button", { name: "New task" }).parentElement
+    ).toContainElement(screen.getByRole("textbox", { name: "Search tasks" }))
+  })
 })
 
 describe("shared task time filter", () => {
